@@ -14,7 +14,7 @@ permissions:
 
 jobs:
   plugin-ci:
-    uses: SignalK/signalk-server/.github/workflows/plugin-ci.yml@db5c8403bacb624a098612d7d35a15a92e5c150b # master
+    uses: SignalK/signalk-server/.github/workflows/plugin-ci.yml@16f58716d165273c02d440e1d9f6e3cc454d6a2d # master
     with:
       working-directory: packages/signalk-plugin
       # The plugin needs Node 24 or later for node:sqlite (engines in its package.json).
