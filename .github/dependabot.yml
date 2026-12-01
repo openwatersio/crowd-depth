@@ -12,5 +12,10 @@ updates:
     schedule:
       interval: weekly
     groups:
+      slackwater:
+        patterns: ["slackwater", "@slackwater/*"]
+      slackwater-security:
+        applies-to: security-updates
+        patterns: ["slackwater", "@slackwater/*"]
       npm:
         patterns: ["*"]
