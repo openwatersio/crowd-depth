@@ -4,7 +4,7 @@
   "description": "Tide levels from the Slackwater engine for the grid's tide reduction",
   "type": "module",
   "dependencies": {
-    "@slackwater/database": "1.0.0-beta.20261102",
+    "@slackwater/database": "1.0.1-beta.20261107",
     "slackwater": "1.0.0-beta.7"
   }
 }
