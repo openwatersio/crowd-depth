@@ -17,6 +17,7 @@ class Handler(SimpleHTTPRequestHandler):
     """Serves Stillwell's files with an ETag, as its bucket does, and counts the GETs."""
 
     gets: ClassVar[list[str]] = []
+    agents: ClassVar[list[str]] = []
 
     def end_headers(self):
         path = self.translate_path(self.path)
@@ -29,7 +30,12 @@ class Handler(SimpleHTTPRequestHandler):
 
     def do_GET(self):
         Handler.gets.append(self.path)
+        Handler.agents.append(self.headers.get("User-Agent", ""))
         super().do_GET()
+
+    def do_HEAD(self):
+        Handler.agents.append(self.headers.get("User-Agent", ""))
+        super().do_HEAD()
 
     def log_message(self, *args):
         pass
@@ -45,6 +51,7 @@ def bucket(tmp_path, monkeypatch):
     stillwell.stations.cache_clear()
     stillwell.years.cache_clear()
     Handler.gets = []
+    Handler.agents = []
     stations(root)
     yield root
     server.shutdown()
@@ -154,6 +161,15 @@ def test_a_year_file_is_downloaded_again_only_when_its_version_changes(bucket):
     second = stillwell.year_file("coops", "g1", 1, 2024)
     assert second != first and second.exists() and not first.exists()
     assert Handler.gets.count("/coops/g1/levels/1/2024.parquet") == 2
+
+
+def test_every_request_names_crowd_depth_as_its_reader(bucket):
+    obs(bucket, "g1/levels/1/2024.parquet", [("2024-03-01 00:00:00", 1.5, 0)])
+    stillwell.year_file("coops", "g1", 1, 2024)  # a HEAD for its ETag, then a GET
+    stillwell.observed("coops", "g1", datetime(2024, 3, 1), datetime(2024, 4, 1))
+    assert any(a.startswith("duckdb/") for a in Handler.agents)
+    assert any(a.startswith("crowd-depth-grid/") for a in Handler.agents)
+    assert all("crowd-depth-grid/" in a and "github.com" in a for a in Handler.agents)
 
 
 def test_an_inventory_copied_without_its_path_column_is_read(bucket):

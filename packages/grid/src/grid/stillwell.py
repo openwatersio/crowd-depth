@@ -6,13 +6,14 @@ station's own datum, with each datum epoch's files apart, at
 `<source>/<station>/levels/<epoch>/<year>.parquet`. A year file is downloaded once into the
 shared cache and kept under the `version` the source's inventory (`<source>/inventory.parquet`)
 gives it, so it is downloaded again only when its rows change. Where a source has no
-inventory yet, or lists a station as being rewritten, the file's ETag stands in for its
-version. A file with neither, or one the cache can't take, is read from Stillwell instead.
+inventory yet, or its inventory doesn't list a station or marks it as being rewritten, the
+file's ETag stands in for its version. A file with neither, or one the cache can't take, is read from Stillwell instead.
 """
 
 import contextlib
 import functools
 import http.client
+import importlib.metadata
 import re
 import threading
 import urllib.error
@@ -26,6 +27,12 @@ import duckdb
 from . import cache
 
 HOST = "https://stillwell.openwaters.io"
+# Stillwell refuses a request without a User-Agent naming its reader and a contact, and
+# refuses DuckDB's and urllib's own.
+USER_AGENT = (
+    f"crowd-depth-grid/{importlib.metadata.version('grid')}"
+    " (+https://github.com/openwatersio/crowd-depth)"
+)
 # The flags kept: good, interpolated and preliminary; suspect and bad are left out.
 MAX_FLAG = 2
 # Each read is a few year files; several run at once beside the Slackwater helper.
@@ -38,7 +45,7 @@ _failed: dict[Path, Path] = {}
 
 
 def _sql(query: str, params=None) -> list:
-    con = duckdb.connect()
+    con = duckdb.connect(config={"custom_user_agent": USER_AGENT})
     try:
         con.execute("SET TimeZone = 'UTC'")
         con.execute("SET memory_limit = ?", [MEMORY_LIMIT])
@@ -97,7 +104,7 @@ def url(source: str, station: str, epoch: int, year: int) -> str:
 
 def _etag(href: str) -> str | None:
     """The file's ETag, or None where there is no file."""
-    req = urllib.request.Request(href, method="HEAD")
+    req = urllib.request.Request(href, method="HEAD", headers={"User-Agent": USER_AGENT})
     try:
         with urllib.request.urlopen(req, timeout=60) as r:
             return r.headers.get("ETag") or ""
@@ -142,7 +149,12 @@ def year_file(source: str, station: str, epoch: int, year: int) -> Path | str | 
         if waited and _failed.get(key) == dest:
             return href
         try:
-            with cache.writing(dest) as tmp, urllib.request.urlopen(href, timeout=300) as r:
+            with (
+                cache.writing(dest) as tmp,
+                urllib.request.urlopen(
+                    urllib.request.Request(href, headers={"User-Agent": USER_AGENT}), timeout=300
+                ) as r,
+            ):
                 tmp.write_bytes(r.read())
         except (OSError, http.client.HTTPException):
             _failed[key] = dest
