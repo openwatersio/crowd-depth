@@ -85,7 +85,7 @@ npm pack --dry-run -w crowd-depth
 
 It also runs the end-to-end suite (below) and boots the API Worker under `wrangler dev` with production settings, failing if it crashes at startup.
 
-`.github/workflows/plugin-ci.yml` runs Signal K's shared plugin CI on the plugin: it installs, builds and tests it on Linux, macOS and Windows. The [Signal K plugin registry](https://signalk.org/signalk-plugin-registry/) scores the plugin partly by this run on the commit a release was published from, which it finds through the published package's `gitHead`.
+`.github/workflows/plugin-ci.yml` runs Signal K's shared plugin CI on the plugin: it installs, builds and tests it on Linux x64 and arm64. The [Signal K plugin registry](https://signalk.org/signalk-plugin-registry/) scores the plugin partly by this run on the commit a release was published from, which it finds through the published package's `gitHead`.
 
 ### Working on the plugin
 
