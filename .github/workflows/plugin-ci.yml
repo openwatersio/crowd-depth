@@ -1,6 +1,4 @@
-# Signal K's shared plugin CI: installs, builds and tests the plugin on Linux,
-# macOS and Windows. The Signal K plugin registry looks for this run on the
-# commit each release is published from and scores the plugin by it.
+# The Signal K plugin registry scores the plugin using the CI run on the commit each release is published from.
 name: Signal K Plugin CI
 
 on:
@@ -14,7 +12,7 @@ permissions:
 
 jobs:
   plugin-ci:
-    uses: SignalK/signalk-server/.github/workflows/plugin-ci.yml@db5c8403bacb624a098612d7d35a15a92e5c150b # master
+    uses: SignalK/signalk-server/.github/workflows/plugin-ci.yml@40e02eadf761d77fa20ae4df453c20ed80e6941e # master
     with:
       working-directory: packages/signalk-plugin
       # The plugin needs Node 24 or later for node:sqlite (engines in its package.json).
