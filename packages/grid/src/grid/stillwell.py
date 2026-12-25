@@ -2,16 +2,18 @@
 
 Stillwell (https://stillwell.openwaters.io, documented in openwatersio/stillwell
 `docs/data.md`) keeps each station's observations as one Parquet file per year, in the
-station's own datum, with each datum epoch's files apart. A year file is downloaded once
-into the shared cache and kept under the `version` Stillwell's years listing gives it, so
-it is downloaded again only when its rows change. Where a source has no years listing yet,
-or lists a station as being rewritten, the file's ETag stands in for its version. A file
-with neither, or one the cache can't take, is read from Stillwell instead.
+station's own datum, with each datum epoch's files apart, at
+`<source>/<station>/levels/<epoch>/<year>.parquet`. A year file is downloaded once into the
+shared cache and kept under the `version` the source's inventory (`<source>/inventory.parquet`)
+gives it, so it is downloaded again only when its rows change. Where a source has no
+inventory yet, or its inventory doesn't list a station or marks it as being rewritten, the
+file's ETag stands in for its version. A file with neither, or one the cache can't take, is read from Stillwell instead.
 """
 
 import contextlib
 import functools
 import http.client
+import importlib.metadata
 import re
 import threading
 import urllib.error
@@ -25,6 +27,12 @@ import duckdb
 from . import cache
 
 HOST = "https://stillwell.openwaters.io"
+# Stillwell refuses a request without a User-Agent naming its reader and a contact, and
+# refuses DuckDB's and urllib's own.
+USER_AGENT = (
+    f"crowd-depth-grid/{importlib.metadata.version('grid')}"
+    " (+https://github.com/openwatersio/crowd-depth)"
+)
 # The flags kept: good, interpolated and preliminary; suspect and bad are left out.
 MAX_FLAG = 2
 # Each read is a few year files; several run at once beside the Slackwater helper.
@@ -37,7 +45,7 @@ _failed: dict[Path, Path] = {}
 
 
 def _sql(query: str, params=None) -> list:
-    con = duckdb.connect()
+    con = duckdb.connect(config={"custom_user_agent": USER_AGENT})
     try:
         con.execute("SET TimeZone = 'UTC'")
         con.execute("SET memory_limit = ?", [MEMORY_LIMIT])
@@ -63,13 +71,15 @@ def stations(source: str) -> dict[str, dict]:
 
 @functools.cache
 def years(source: str) -> dict[str, dict[tuple[int, int], str]] | None:
-    """Each station's year files, {(epoch, year): version}, by `source_id`; None where the
-    source has no years listing. A station the listing marks as being rewritten is left
-    out, as is one with a row lacking its version, so its files are checked one by one."""
+    """Each station's year files, {(epoch, year): version}, by `source_id`, from the
+    source's inventory; None where the source has none. A station the inventory marks as
+    being rewritten is left out, as is one with a row lacking its version, so its files are
+    checked one by one. The inventory's `path` isn't read: a copied inventory lacks it, and
+    `url` gives the same path."""
     try:
         rows = _sql(
             f"""SELECT id, epoch, year, version
-            FROM '{HOST}/stations/years/{source}.parquet'"""
+            FROM '{HOST}/{source}/inventory.parquet'"""
         )
     except duckdb.HTTPException as e:
         if "404" in str(e):
@@ -88,13 +98,13 @@ def years(source: str) -> dict[str, dict[tuple[int, int], str]] | None:
 
 
 def url(source: str, station: str, epoch: int, year: int) -> str:
-    part = "" if epoch == 1 else f"/{epoch}"
-    return f"{HOST}/obs/{source}/{urllib.parse.quote(station, safe='')}{part}/{year}.parquet"
+    station = urllib.parse.quote(station, safe="")
+    return f"{HOST}/{source}/{station}/levels/{epoch}/{year}.parquet"
 
 
 def _etag(href: str) -> str | None:
     """The file's ETag, or None where there is no file."""
-    req = urllib.request.Request(href, method="HEAD")
+    req = urllib.request.Request(href, method="HEAD", headers={"User-Agent": USER_AGENT})
     try:
         with urllib.request.urlopen(req, timeout=60) as r:
             return r.headers.get("ETag") or ""
@@ -105,8 +115,8 @@ def _etag(href: str) -> str | None:
 
 
 def version(source: str, station: str, epoch: int, year: int) -> str | None:
-    """A year file's version from the years listing, or its ETag; None where it has no
-    file, and "" where it has neither."""
+    """A year file's version from the inventory, or its ETag; None where it has no file,
+    and "" where it has neither."""
     listed = years(source)
     if listed is not None and station in listed:
         return listed[station].get((epoch, year))
@@ -139,7 +149,12 @@ def year_file(source: str, station: str, epoch: int, year: int) -> Path | str | 
         if waited and _failed.get(key) == dest:
             return href
         try:
-            with cache.writing(dest) as tmp, urllib.request.urlopen(href, timeout=300) as r:
+            with (
+                cache.writing(dest) as tmp,
+                urllib.request.urlopen(
+                    urllib.request.Request(href, headers={"User-Agent": USER_AGENT}), timeout=300
+                ) as r,
+            ):
                 tmp.write_bytes(r.read())
         except (OSError, http.client.HTTPException):
             _failed[key] = dest
