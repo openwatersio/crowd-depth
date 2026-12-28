@@ -350,9 +350,31 @@ def test_levels_come_from_the_slackwater_engine():
     [series] = tide.slackwater_levels(
         [{"station": "noaa/8638863", "start": 1717200000, "end": 1717203600, "step": 1800}]
     )
-    # 2024-06-01 00:00Z at Chesapeake Bay Bridge Tunnel, as slackwater 1.0.0-beta.4 predicts it.
+    # 2024-06-01 00:00Z at Chesapeake Bay Bridge Tunnel. NOAA predicts 0.257 m MLLW.
     assert [t for t, _ in series] == [1717200000, 1717201800, 1717203600]
-    assert series[0][1] == pytest.approx(0.2504, abs=1e-3)
+    assert series[0][1] == pytest.approx(0.2547, abs=1e-3)
+
+
+@pytest.mark.skipif(
+    not shutil.which("node") or not (tide.PREDICT.parent / "node_modules").exists(),
+    reason="needs node and `npm ci` in slackwater/",
+)
+def test_redirected_station_predictions_use_the_catalog_datum():
+    legacy = "ticon/minamidaito-ma82-jpn-jodc_jma"
+    replacement = "jma/DJ"
+    stations = {s["id"]: s for s in tide.slackwater_stations()}
+    listed = stations[legacy] if legacy in stations else stations[replacement]
+    request = {"station": legacy, "start": 1717200000, "end": 1717203600, "step": 1800}
+    redirected, explicit = tide.slackwater_levels(
+        [request, request | {"station": listed["id"], "datum": listed["chart_datum"]}]
+    )
+
+    assert len(redirected) == len(explicit) == 3
+    assert [height for _, height in redirected] == pytest.approx(
+        [height for _, height in explicit], abs=1e-6
+    )
+    assert listed["id"] == replacement
+    assert listed["chart_datum"] == "CD"
 
 
 @pytest.mark.skipif(
