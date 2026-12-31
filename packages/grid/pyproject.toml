@@ -24,7 +24,7 @@ grid = "grid.cli:main"
 
 [dependency-groups]
 dev = [
-    "pyarrow>=20",
+    "pyarrow>=26.0.1",
     "pytest>=8",
     "pytest-xdist>=3.8.0",
     "ruff>=0.12",
