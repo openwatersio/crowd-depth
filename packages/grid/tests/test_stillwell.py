@@ -17,6 +17,7 @@ class Handler(SimpleHTTPRequestHandler):
     """Serves Stillwell's files with an ETag, as its bucket does, and counts the GETs."""
 
     gets: ClassVar[list[str]] = []
+    agents: ClassVar[list[str]] = []
 
     def end_headers(self):
         path = self.translate_path(self.path)
@@ -29,7 +30,12 @@ class Handler(SimpleHTTPRequestHandler):
 
     def do_GET(self):
         Handler.gets.append(self.path)
+        Handler.agents.append(self.headers.get("User-Agent", ""))
         super().do_GET()
+
+    def do_HEAD(self):
+        Handler.agents.append(self.headers.get("User-Agent", ""))
+        super().do_HEAD()
 
     def log_message(self, *args):
         pass
@@ -45,6 +51,7 @@ def bucket(tmp_path, monkeypatch):
     stillwell.stations.cache_clear()
     stillwell.years.cache_clear()
     Handler.gets = []
+    Handler.agents = []
     stations(root)
     yield root
     server.shutdown()
@@ -85,7 +92,7 @@ def stations(root):
 
 def obs(root, path, rows):
     """A year file of (time, level_m, flag)."""
-    dest = root / "obs" / "coops" / path
+    dest = root / "coops" / path
     dest.parent.mkdir(parents=True, exist_ok=True)
     values = ", ".join(f"(TIMESTAMPTZ '{t}+00', {v}::FLOAT, {f}::UTINYINT)" for t, v, f in rows)
     sql(
@@ -96,18 +103,21 @@ def obs(root, path, rows):
 
 
 def years(root, rows):
-    (root / "stations" / "years").mkdir(parents=True, exist_ok=True)
-    values = ", ".join(f"('{i}', {e}, {y}, '{v}')" for i, e, y, v in rows)
+    """The source's inventory of (id, epoch, year, version), each row naming its file."""
+    (root / "coops").mkdir(parents=True, exist_ok=True)
+    values = ", ".join(
+        f"('{i}', {e}, {y}, '{v}', '{i}/levels/{e}/{y}.parquet')" for i, e, y, v in rows
+    )
     sql(
-        f"""COPY (SELECT * FROM (VALUES {values}) t(id, epoch, year, version))
-        TO '{root}/stations/years/coops.parquet'"""
+        f"""COPY (SELECT * FROM (VALUES {values}) t(id, epoch, year, version, path))
+        TO '{root}/coops/inventory.parquet'"""
     )
 
 
 def test_levels_leave_out_suspect_and_bad_values(bucket):
     obs(
         bucket,
-        "g1/2024.parquet",
+        "g1/levels/1/2024.parquet",
         [
             ("2024-03-01 00:00:00", 1.5, 0),
             ("2024-03-01 00:06:00", 1.6, 2),
@@ -126,10 +136,10 @@ def test_levels_leave_out_suspect_and_bad_values(bucket):
 def test_an_earlier_epochs_levels_are_put_in_the_current_datum(bucket):
     obs(
         bucket,
-        "g2/2024.parquet",
+        "g2/levels/1/2024.parquet",
         [("2024-06-30 23:54:00", 2.0, 0), ("2024-07-01 00:00:00", 9.0, 0)],
     )
-    obs(bucket, "g2/2/2024.parquet", [("2024-07-01 00:00:00", 1.4, 0)])
+    obs(bucket, "g2/levels/2/2024.parquet", [("2024-07-01 00:00:00", 1.4, 0)])
     got = stillwell.observed("coops", "g2", datetime(2024, 6, 30), datetime(2024, 7, 2))
     # Epoch 1's row past its `until` isn't part of the series.
     assert got == [
@@ -139,22 +149,42 @@ def test_an_earlier_epochs_levels_are_put_in_the_current_datum(bucket):
 
 
 def test_a_year_file_is_downloaded_again_only_when_its_version_changes(bucket):
-    obs(bucket, "g1/2024.parquet", [("2024-03-01 00:00:00", 1.5, 0)])
+    obs(bucket, "g1/levels/1/2024.parquet", [("2024-03-01 00:00:00", 1.5, 0)])
     years(bucket, [("coops/g1", 1, 2024, "aaa")])
     first = stillwell.year_file("coops", "g1", 1, 2024)
     assert stillwell.year_file("coops", "g1", 1, 2024) == first
     # Listed as missing: no request at all.
     assert stillwell.year_file("coops", "g1", 1, 2023) is None
-    assert Handler.gets.count("/obs/coops/g1/2024.parquet") == 1
+    assert Handler.gets.count("/coops/g1/levels/1/2024.parquet") == 1
     years(bucket, [("coops/g1", 1, 2024, "bbb")])
     stillwell.years.cache_clear()
     second = stillwell.year_file("coops", "g1", 1, 2024)
     assert second != first and second.exists() and not first.exists()
-    assert Handler.gets.count("/obs/coops/g1/2024.parquet") == 2
+    assert Handler.gets.count("/coops/g1/levels/1/2024.parquet") == 2
+
+
+def test_every_request_names_crowd_depth_as_its_reader(bucket):
+    obs(bucket, "g1/levels/1/2024.parquet", [("2024-03-01 00:00:00", 1.5, 0)])
+    stillwell.year_file("coops", "g1", 1, 2024)  # a HEAD for its ETag, then a GET
+    stillwell.observed("coops", "g1", datetime(2024, 3, 1), datetime(2024, 4, 1))
+    assert any(a.startswith("duckdb/") for a in Handler.agents)
+    assert any(a.startswith("crowd-depth-grid/") for a in Handler.agents)
+    assert all("crowd-depth-grid/" in a and "github.com" in a for a in Handler.agents)
+
+
+def test_an_inventory_copied_without_its_path_column_is_read(bucket):
+    obs(bucket, "g1/levels/1/2024.parquet", [("2024-03-01 00:00:00", 1.5, 0)])
+    sql(
+        f"""COPY (SELECT 'coops/g1' AS id, 1 AS epoch, 2024 AS year, 'aaa' AS version)
+        TO '{bucket}/coops/inventory.parquet'"""
+    )
+    assert stillwell.version("coops", "g1", 1, 2024) == "aaa"
+    got = stillwell.observed("coops", "g1", datetime(2024, 3, 1), datetime(2024, 4, 1))
+    assert got == [(datetime(2024, 3, 1), pytest.approx(1.5))]
 
 
 def test_threads_asking_for_one_year_file_download_it_once(bucket, monkeypatch):
-    obs(bucket, "g1/2024.parquet", [("2024-03-01 00:00:00", 1.5, 0)])
+    obs(bucket, "g1/levels/1/2024.parquet", [("2024-03-01 00:00:00", 1.5, 0)])
     years(bucket, [("coops/g1", 1, 2024, "aaa")])
     do_get = Handler.do_GET
 
@@ -173,19 +203,19 @@ def test_threads_asking_for_one_year_file_download_it_once(bucket, monkeypatch):
 
     with ThreadPoolExecutor(8) as pool:
         paths = list(pool.map(fetch, range(8)))
-    assert Handler.gets.count("/obs/coops/g1/2024.parquet") == 1
+    assert Handler.gets.count("/coops/g1/levels/1/2024.parquet") == 1
     assert len(set(paths)) == 1
     assert all(duckdb.sql(f"SELECT count(*) FROM '{p}'").fetchone() == (1,) for p in paths)
 
 
 def test_threads_waiting_on_a_failed_download_read_from_stillwell(bucket, monkeypatch):
-    obs(bucket, "g1/2024.parquet", [("2024-03-01 00:00:00", 1.5, 0)])
+    obs(bucket, "g1/levels/1/2024.parquet", [("2024-03-01 00:00:00", 1.5, 0)])
     years(bucket, [("coops/g1", 1, 2024, "aaa")])
 
     do_get = Handler.do_GET
 
     def unavailable(self):
-        if not self.path.startswith("/obs/"):
+        if "/levels/" not in self.path:
             return do_get(self)
         Handler.gets.append(self.path)
         time.sleep(0.2)
@@ -203,38 +233,40 @@ def test_threads_waiting_on_a_failed_download_read_from_stillwell(bucket, monkey
         paths = list(pool.map(fetch, range(8)))
     href = stillwell.url("coops", "g1", 1, 2024)
     assert paths == [href] * 8
-    assert Handler.gets.count("/obs/coops/g1/2024.parquet") == 1
+    assert Handler.gets.count("/coops/g1/levels/1/2024.parquet") == 1
     # A later call tries again.
     assert stillwell.year_file("coops", "g1", 1, 2024) == href
-    assert Handler.gets.count("/obs/coops/g1/2024.parquet") == 2
+    assert Handler.gets.count("/coops/g1/levels/1/2024.parquet") == 2
 
 
-def test_without_a_years_listing_the_etag_versions_a_year_file(bucket):
-    obs(bucket, "g1/2024.parquet", [("2024-03-01 00:00:00", 1.5, 0)])
+def test_without_an_inventory_the_etag_versions_a_year_file(bucket):
+    obs(bucket, "g1/levels/1/2024.parquet", [("2024-03-01 00:00:00", 1.5, 0)])
     first = stillwell.year_file("coops", "g1", 1, 2024)
     assert stillwell.year_file("coops", "g1", 1, 2024) == first
     assert stillwell.year_file("coops", "g1", 1, 2023) is None
-    obs(bucket, "g1/2024.parquet", [("2024-03-01 00:00:00", 1.6, 0)])
+    obs(bucket, "g1/levels/1/2024.parquet", [("2024-03-01 00:00:00", 1.6, 0)])
     assert stillwell.year_file("coops", "g1", 1, 2024) != first
-    assert Handler.gets.count("/obs/coops/g1/2024.parquet") == 2
+    assert Handler.gets.count("/coops/g1/levels/1/2024.parquet") == 2
 
 
-def test_a_station_the_listing_marks_is_checked_by_its_etag(bucket):
-    obs(bucket, "g1/2024.parquet", [("2024-03-01 00:00:00", 1.5, 0)])
-    (bucket / "stations" / "years").mkdir(parents=True)
-    years_rows = "('coops/g1', 1, 2023, 'aaa'), ('coops/g1', NULL, NULL, NULL)"
-    sql(
-        f"""COPY (SELECT * FROM (VALUES {years_rows}) t(id, epoch, year, version))
-        TO '{bucket}/stations/years/coops.parquet'"""
+def test_a_station_the_inventory_marks_is_checked_by_its_etag(bucket):
+    obs(bucket, "g1/levels/1/2024.parquet", [("2024-03-01 00:00:00", 1.5, 0)])
+    years_rows = (
+        "('coops/g1', 1, 2023, 'aaa', 'coops/g1/levels/1/2023.parquet'),"
+        " ('coops/g1', NULL, NULL, NULL, NULL)"
     )
-    # The listing has no 2024 row, but a marked station's rows may be out of date.
+    sql(
+        f"""COPY (SELECT * FROM (VALUES {years_rows}) t(id, epoch, year, version, path))
+        TO '{bucket}/coops/inventory.parquet'"""
+    )
+    # The inventory has no 2024 row, but a marked station's rows may be out of date.
     assert stillwell.year_file("coops", "g1", 1, 2024) is not None
 
 
 def test_stillwell_residuals_are_observed_in_mllw_minus_slackwater(bucket, monkeypatch):
     obs(
         bucket,
-        "g1/2024.parquet",
+        "g1/levels/1/2024.parquet",
         [
             ("2024-03-01 00:00:00", 1.5, 0),
             ("2024-03-01 00:06:00", 1.6, 0),
@@ -263,7 +295,7 @@ def test_stillwell_residuals_are_observed_in_mllw_minus_slackwater(bucket, monke
 
 def test_a_gauge_without_mllw_takes_its_residuals_in_msl(bucket, monkeypatch):
     for gauge in ("river", "bare"):
-        obs(bucket, f"{gauge}/2024.parquet", [("2024-03-01 00:00:00", 2.5, 0)])
+        obs(bucket, f"{gauge}/levels/1/2024.parquet", [("2024-03-01 00:00:00", 2.5, 0)])
     asked = []
 
     def levels(requests):
@@ -281,15 +313,15 @@ def test_a_gauge_without_mllw_takes_its_residuals_in_msl(bucket, monkeypatch):
 
 
 def test_december_reads_only_its_own_year(bucket):
-    obs(bucket, "g1/2024.parquet", [("2024-12-31 23:54:00", 1.5, 0)])
-    obs(bucket, "g1/2025.parquet", [("2025-01-01 00:00:00", 1.6, 0)])
+    obs(bucket, "g1/levels/1/2024.parquet", [("2024-12-31 23:54:00", 1.5, 0)])
+    obs(bucket, "g1/levels/1/2025.parquet", [("2025-01-01 00:00:00", 1.6, 0)])
     got = stillwell.observed("coops", "g1", datetime(2024, 12, 1), datetime(2025, 1, 1))
     assert len(got) == 1
-    assert "/obs/coops/g1/2025.parquet" not in Handler.gets
+    assert "/coops/g1/levels/1/2025.parquet" not in Handler.gets
 
 
 def test_a_year_file_the_cache_cant_take_is_read_from_stillwell(bucket, monkeypatch):
-    obs(bucket, "g1/2024.parquet", [("2024-03-01 00:00:00", 1.5, 0)])
+    obs(bucket, "g1/levels/1/2024.parquet", [("2024-03-01 00:00:00", 1.5, 0)])
 
     def unwritable(dest):
         raise PermissionError(dest)
@@ -320,18 +352,18 @@ def test_a_months_versions_change_with_its_year_files(bucket):
     start, end = datetime(2024, 6, 1), datetime(2024, 8, 1)
     assert stillwell.versions("coops", "g2", start, end) is None
     assert stillwell.observed("coops", "g2", start, end) is None
-    obs(bucket, "g2/2024.parquet", [("2024-06-30 23:54:00", 2.0, 0)])
+    obs(bucket, "g2/levels/1/2024.parquet", [("2024-06-30 23:54:00", 2.0, 0)])
     first = stillwell.versions("coops", "g2", start, end)
     # The later epoch's file appearing, as a backfill would bring it, changes them.
-    obs(bucket, "g2/2/2024.parquet", [("2024-07-01 00:00:00", 1.4, 0)])
+    obs(bucket, "g2/levels/2/2024.parquet", [("2024-07-01 00:00:00", 1.4, 0)])
     second = stillwell.versions("coops", "g2", start, end)
     assert first.startswith("1/2024=") and "2/2024=-" in first and "2/2024=-" not in second
-    obs(bucket, "g2/2/2024.parquet", [("2024-07-01 00:00:00", 1.5, 0)])
+    obs(bucket, "g2/levels/2/2024.parquet", [("2024-07-01 00:00:00", 1.5, 0)])
     assert stillwell.versions("coops", "g2", start, end) != second
 
 
 def test_observations_slackwater_cant_predict_are_a_month_it_cant_give(bucket, monkeypatch):
-    obs(bucket, "g1/2024.parquet", [("2024-03-01 00:00:00", 1.5, 0)])
+    obs(bucket, "g1/levels/1/2024.parquet", [("2024-03-01 00:00:00", 1.5, 0)])
     monkeypatch.setattr(tide, "slackwater_levels", lambda requests: [[] for _ in requests])
     assert tide.stillwell_residuals("g1", date(2024, 3, 1)) is None
     # Predictions at other times, or residuals past the limit, aren't Stillwell's record either.
@@ -354,7 +386,7 @@ def test_the_coops_gauge_listing_asks_for_water_level_stations(monkeypatch):
 def test_a_month_with_no_values_is_one_stillwell_cant_give(bucket):
     obs(
         bucket,
-        "g1/2024.parquet",
+        "g1/levels/1/2024.parquet",
         [("2024-03-01 00:00:00", 1.5, 0), ("2024-03-01 00:06:00", 1.6, 4)],
     )
     # Values, all flagged: Stillwell's record is that there are none.
@@ -366,8 +398,8 @@ def test_a_month_with_no_values_is_one_stillwell_cant_give(bucket):
 def test_a_flagged_value_in_the_earlier_epoch_still_beats_a_rejected_one(bucket, monkeypatch):
     rows = stillwell.stations("coops")
     rows["g2"]["epochs"][1]["rejected"] = True
-    obs(bucket, "g2/2024.parquet", [("2024-06-30 23:54:00", 2.0, 4)])
-    obs(bucket, "g2/2/2024.parquet", [("2024-06-30 23:54:00", 9.0, 0)])
+    obs(bucket, "g2/levels/1/2024.parquet", [("2024-06-30 23:54:00", 2.0, 4)])
+    obs(bucket, "g2/levels/2/2024.parquet", [("2024-06-30 23:54:00", 9.0, 0)])
     # The rejected epoch's file holds a value before its span, as after an epoch moves back.
     rows["g2"]["epochs"][1]["since"] = datetime(2024, 6, 30)
     got = stillwell.observed("coops", "g2", datetime(2024, 6, 30), datetime(2024, 7, 1))
